@@ -8,7 +8,7 @@
     "authors": ["APatch Modules Team"],
     "license": "GPL-2.0-only",
     "moduleid": "selinux_magisk_access_filter",
-    "version": "1.1.6.1",
-    "VersionCode": 10000,
-    "downloadUrl": "https://cdn.admirecn.de/selinux_hook_1.1.6.1.kpm"
+    "version": "1.1.8",
+    "VersionCode": 10001,
+    "downloadUrl": "https://cdn.admirecn.de/selinux_hook_1.1.8.kpm"
 }

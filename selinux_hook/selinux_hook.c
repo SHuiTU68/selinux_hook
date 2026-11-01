@@ -464,6 +464,9 @@ static struct access_probe g_probes[ACCESS_PROBE_SLOTS];
 static struct clean_eval_scope g_clean_eval_scopes[CLEAN_EVAL_SCOPE_SLOTS];
 static struct status_read_scope g_status_read_scopes[STATUS_READ_SCOPE_SLOTS];
 static unsigned char g_clean_status_bytes[SELINUX_STATUS_SIZE];
+static void *g_fake_status_page;
+static bool g_status_page_redirect_hooked;
+static void *(*vmalloc_to_page_fn)(const void *addr);
 
 /* Spinlock guards for the scope arrays.  We do not use DEFINE_SPINLOCK +
  * spin_lock() because the running kernel on this device does not export
@@ -544,9 +547,12 @@ static void uninstall_write_op_hooks(void);
 static void uninstall_inline_hooks(void);
 static bool event_is_post_init(const char *event);
 static void try_complete_deferred_write_op_install(const char *reason);
+static void before_sel_mmap_handle_status(hook_fargs2_t *a, void *u);
 static void after_sel_mmap_handle_status(hook_fargs2_t *a, void *u);
-static void before_selinux_status_update_seqlock(hook_fargs4_t *a, void *u);
-static void before_selinux_status_update_policyload(hook_fargs4_t *a, void *u);
+static void before_selinux_kernel_status_page(hook_fargs4_t *a, void *u);
+static void after_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u);
+static bool install_status_page_redirect(void);
+static unsigned long status_page_size(void);
 
 /*
  * Patch the seqno field (5th whitespace-separated token, formatted as "%u")
@@ -596,10 +602,14 @@ static ssize_t patch_response_seqno(char *buf, ssize_t ret, u32 new_seqno)
 
     diff = (ssize_t)ns_len - (ssize_t)(p - tok_start);
     if (diff != 0) {
-        /* Shift the remainder of the string left or right */
+        /*
+         * Shift the remainder (including the trailing NUL) left or right.
+         * The old code stopped at `end`, which left stale bytes behind on a
+         * right shift and dropped the terminator on a left shift.
+         */
         char *dst = tok_start + ns_len;
         char *src = p;
-        size_t move = (size_t)(end - src);
+        size_t move = (size_t)(end - src) + 1;
         int j;
         if (diff < 0) {
             for (j = 0; j < (int)move; j++) dst[j] = src[j];
@@ -615,6 +625,43 @@ static ssize_t patch_response_seqno(char *buf, ssize_t ret, u32 new_seqno)
             tok_start[k] = new_str[k];
     }
     return ret;
+}
+
+/*
+ * Stock sel_write_access() answers with exactly six space separated fields:
+ *   "%x %x %x %x %u %x"
+ * Some KernelPatch builds (selinux_hide my_write_access_new) format the same
+ * string with snprintf(buf, size, ...) where size is the *request* length, so
+ * a response longer than the query is truncated and read() returns the stale
+ * NUL padding.  Duck Detector classifies such a response as
+ * INVALID_ACCESS_RESULT.  Treat anything that is not six non-empty,
+ * NUL-free fields as malformed.
+ */
+static bool access_response_is_well_formed(const char *buf, ssize_t ret)
+{
+    ssize_t i;
+    int fields = 1;
+    int token_len = 0;
+
+    if (!buf || ret <= 0)
+        return false;
+
+    for (i = 0; i < ret; i++) {
+        char c = buf[i];
+
+        if (c == '\0' || c == '\n')
+            return false;
+        if (c == ' ') {
+            if (token_len == 0)
+                return false;
+            fields++;
+            token_len = 0;
+            continue;
+        }
+        token_len++;
+    }
+
+    return fields == 6 && token_len > 0;
 }
 
 static void copy_bytes(void *dst, const void *src, size_t len)
@@ -640,6 +687,21 @@ static void zero_bytes(void *dst, size_t len)
 
     for (i = 0; i < len; i++)
         d[i] = 0;
+}
+
+static ssize_t write_clean_denied_access_response(char *buf, size_t size)
+{
+    static const char response[] = "0 ffffffff 0 ffffffff 1 0";
+    size_t len = sizeof(response) - 1;
+
+    if (!buf || size < len)
+        return -EINVAL;
+
+    copy_bytes(buf, response, len);
+    if (size > len)
+        buf[len] = '\0';
+
+    return (ssize_t)len;
 }
 
 static int copy_status_to_user(void __user *dst, const void *src, size_t len)
@@ -2244,8 +2306,12 @@ static bool context_token_matches(const char *query, const char *lit)
 
 static bool dirtysepolicy_context_should_hide(const char *query)
 {
-    if (!selinux_414_compat_path())
-        return false;
+    /*
+     * This used to be 4.14-only because only that path had a verified clean
+     * policydb.  The hidden-context answer ("invalid context") does not need
+     * a policy snapshot, and duck detector probes these names on every
+     * Android version, so keep it active on modern kernels too.
+     */
 
     /*
      * DirtySepolicy reference:
@@ -2391,8 +2457,6 @@ static bool dirtysepolicy_access_should_deny(const char *query, size_t len)
     const char *src;
     const char *dst;
 
-    if (!selinux_414_compat_path())
-        return false;
     if (!query || !len)
         return false;
 
@@ -3236,7 +3300,25 @@ static void after_sel_write_common(hook_fargs4_t *a, void *u)
     /* Patch seqno in the access response buffer to match /sys/fs/selinux/status */
     if (live_ret > 0 && probe->node && probe->node[0] == 'a') {
         char *rbuf = (char *)a->arg1;
-        ssize_t new_ret = patch_response_seqno(rbuf, live_ret, 1);
+        ssize_t new_ret;
+
+        /*
+         * A built-in KernelPatch selinux_hide formats the access answer with
+         * snprintf(buf, size, ...) instead of scnprintf(buf,
+         * SIMPLE_TRANSACTION_LIMIT, ...).  When the answer is longer than the
+         * request, the tail is truncated and read() returns stale NUL bytes;
+         * Duck Detector then reports INVALID_ACCESS_RESULT.  Never let a
+         * malformed answer escape: rewrite it as a six-field clean decision.
+         */
+        if (!access_response_is_well_formed(rbuf, live_ret)) {
+            new_ret = write_clean_denied_access_response(rbuf, 4096);
+            if (new_ret > 0) {
+                live_ret = (long)new_ret;
+                a->ret = (uint64_t)new_ret;
+            }
+        }
+
+        new_ret = patch_response_seqno(rbuf, live_ret, 1);
         if (new_ret > 0) {
             live_ret = new_ret;
             a->ret = (uint64_t)new_ret;
@@ -3581,6 +3663,7 @@ static void uninstall_inline_hooks(void)
     for (i = 0; i < g_hooks; i++)
         unhook(g_funcs[i]);
     g_hooks = 0;
+    WRITE_ONCE(g_status_page_redirect_hooked, false);
 }
 
 static bool filter_procattr_current(const char *hook, const char *lsm,
@@ -3766,7 +3849,10 @@ static void before_selinux_setprocattr(hook_fargs3_t *a, void *u)
     const char *name = (const char *)a->arg0;
     const void *value = (const void *)a->arg1;
     size_t size = (size_t)a->arg2;
+    uid_t uid = current_uid();
     u32 n;
+
+    a->local.data0 = 0;
 
     n = READ_ONCE(g_selinux_setprocattr_probe_count);
     if (n < 16) {
@@ -3777,11 +3863,27 @@ static void before_selinux_setprocattr(hook_fargs3_t *a, void *u)
                 (void *)a->arg1, size);
     }
 
+    /*
+     * Clean-policy eval scope for the write itself, merged from the
+     * selinux_maf_fork branch: while selinux_setprocattr() resolves the
+     * target context, all sid lookups must consult the clean policydb.
+     */
+    if (!should_bypass_clean_filter(uid) && str_eq_lit(name, "current")) {
+        if (enter_clean_eval_scope())
+            a->local.data0 = 1;
+    }
+
     if (!filter_procattr_current("selinux_setprocattr", NULL, name, value, size))
         return;
 
     a->skip_origin = 1;
     a->ret = -EINVAL;
+}
+
+static void after_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
+{
+    if (a->local.data0)
+        leave_clean_eval_scope();
 }
 
 static ssize_t copy_clean_status_to_user(char __user *buf, size_t count,
@@ -3823,6 +3925,11 @@ static ssize_t copy_clean_status_to_user(char __user *buf, size_t count,
  * sel_mmap_handle_status instead and patch the sequence field in the mapped
  * page to keep it consistent with our spoofed read() path.
  *
+ * The before hook also re-applies the stock selinuxfs ABI rules.  A built-in
+ * KernelPatch selinux_hide remaps its own fake page for app UIDs without
+ * checking vm_pgoff / mapping size / VM_WRITE, which lets Duck Detector's
+ * "Status mmap ABI conformance" probe see invalid mappings being granted.
+ *
  * struct selinux_kernel_status layout (20 bytes):
  *   u32 version;      offset  0
  *   u32 sequence;     offset  4  ← patch to clean value (0 or 4)
@@ -3830,15 +3937,117 @@ static ssize_t copy_clean_status_to_user(char __user *buf, size_t count,
  *   u32 policyload;   offset 12  ← patch to clean value (0 or 1)
  *   u32 deny_unknown; offset 16  (always 1; not patched)
  *
- * struct vm_area_struct vm_start offset:
- *   kernel < 6.1 (no PER_VMA_LOCK): offset 0
- *   kernel >= 6.1 (CONFIG_PER_VMA_LOCK): int(4)+pad(4)+ptr(8) = offset 16
+ * struct vm_area_struct starts with vm_start/vm_end on every supported
+ * kernel (the CONFIG_PER_VMA_LOCK rcu_head union member does not move them);
+ * vm_flags sits at 32 from 6.1 on and at 80 before that.
  */
+#define SELINUX_VM_READ 0x00000001UL
+#define SELINUX_VM_WRITE 0x00000002UL
+#define SELINUX_VM_MAYREAD 0x00000010UL
+#define SELINUX_VM_MAYWRITE 0x00000020UL
+#define SELINUX_VM_ADDR_TAG_MASK (0xFUL << 56)
+#define SELINUX_VMA_SCAN_WORDS 32
+
+static unsigned long status_page_size(void)
+{
+    uint64_t tcr_el1;
+    uint64_t tg1;
+
+    /* TCR_EL1.TG1 selects the TTBR1 (kernel) granule. */
+    asm volatile("mrs %0, tcr_el1" : "=r"(tcr_el1));
+    tg1 = (tcr_el1 >> 30) & 0x3;
+
+    if (tg1 == 1)
+        return 16 * 1024;
+    if (tg1 == 3)
+        return 64 * 1024;
+    return 4 * 1024;
+}
+
+static unsigned long status_vm_flags_offset(unsigned long *vm)
+{
+    unsigned long primary = (kver >= VERSION(6, 1, 0)) ? 32 : 80;
+    unsigned long alt = (kver >= VERSION(6, 1, 0)) ? 80 : 32;
+    unsigned long need = SELINUX_VM_READ | SELINUX_VM_MAYREAD;
+
+    if ((READ_ONCE(vm[primary / sizeof(unsigned long)]) & need) == need)
+        return primary;
+    if ((READ_ONCE(vm[alt / sizeof(unsigned long)]) & need) == need)
+        return alt;
+    return 0;
+}
+
+static bool status_vma_pgoff(unsigned long *vm, void *filp, unsigned long *pgoff)
+{
+    unsigned long want = (unsigned long)filp & ~SELINUX_VM_ADDR_TAG_MASK;
+    int i;
+
+    /* vm_pgoff immediately precedes vm_file, so locate vm_file first. */
+    for (i = 3; i < SELINUX_VMA_SCAN_WORDS; i++) {
+        if ((READ_ONCE(vm[i]) & ~SELINUX_VM_ADDR_TAG_MASK) != want)
+            continue;
+        *pgoff = READ_ONCE(vm[i - 1]);
+        return *pgoff < (1UL << 32);
+    }
+    return false;
+}
+
+static void before_sel_mmap_handle_status(hook_fargs2_t *a, void *u)
+{
+    unsigned long *vm;
+    unsigned long start, end, size, flags_off, flags;
+    unsigned long pgoff = 0;
+
+    if (!a->arg1)
+        return;
+
+    vm = (unsigned long *)a->arg1;
+    start = READ_ONCE(vm[0]);
+    end = READ_ONCE(vm[1]);
+
+    /* Unexpected layout: leave the origin (stock or patched) in charge. */
+    if (start < 0x10000UL || start >= 0xffffff0000000000UL || end <= start)
+        return;
+
+    size = end - start;
+    if (size != status_page_size()) {
+        selinux_hook_dbg("[selinux_hook] STATUS mmap reject size=%lu uid=%d comm=%s\n",
+                         size, current_uid(), current_comm());
+        a->skip_origin = 1;
+        a->ret = -EIO;
+        return;
+    }
+
+    if (status_vma_pgoff(vm, (void *)a->arg0, &pgoff) && pgoff) {
+        selinux_hook_dbg("[selinux_hook] STATUS mmap reject pgoff=%lu uid=%d comm=%s\n",
+                         pgoff, current_uid(), current_comm());
+        a->skip_origin = 1;
+        a->ret = -EIO;
+        return;
+    }
+
+    flags_off = status_vm_flags_offset(vm);
+    if (!flags_off)
+        return;
+
+    flags = READ_ONCE(vm[flags_off / sizeof(unsigned long)]);
+    if (flags & SELINUX_VM_WRITE) {
+        selinux_hook_dbg("[selinux_hook] STATUS mmap reject writable flags=%lx uid=%d comm=%s\n",
+                         flags, current_uid(), current_comm());
+        a->skip_origin = 1;
+        a->ret = -EPERM;
+        return;
+    }
+
+    /* Stock behavior: disallow a later mprotect() turning it writable. */
+    WRITE_ONCE(vm[flags_off / sizeof(unsigned long)],
+               flags & ~SELINUX_VM_MAYWRITE);
+}
+
 static void after_sel_mmap_handle_status(hook_fargs2_t *a, void *u)
 {
     void *vma;
     unsigned long vm_start = 0;
-    unsigned long vm_start_off;
     u32 n;
 
     if ((int)a->ret != 0)
@@ -3848,12 +4057,8 @@ static void after_sel_mmap_handle_status(hook_fargs2_t *a, void *u)
     if (!vma)
         return;
 
-    /* vm_start offset depends on CONFIG_PER_VMA_LOCK presence */
-    vm_start_off = (kver >= VERSION(6, 1, 0)) ? 16 : 0;
-
     if (!copy_from_kernel_nofault_fn ||
-        copy_from_kernel_nofault_fn(&vm_start, (char *)vma + vm_start_off,
-                                    sizeof(vm_start)) != 0)
+        copy_from_kernel_nofault_fn(&vm_start, vma, sizeof(vm_start)) != 0)
         return;
 
     /* Sanity check: must look like a user virtual address */
@@ -3877,6 +4082,73 @@ static void after_sel_mmap_handle_status(hook_fargs2_t *a, void *u)
                      n, current_uid(), current_comm(), vm_start,
                      get_u32_le(g_clean_status_bytes + 4),
                      get_u32_le(g_clean_status_bytes + 12));
+}
+
+/*
+ * Status page redirect, merged from the selinux_maf_fork branch:
+ * sel_open_handle_status() stores selinux_kernel_status_page()'s return value
+ * in filp->private_data, so handing out our own page covers both the read()
+ * and mmap() paths without relying on private structure offsets.
+ */
+static void before_selinux_kernel_status_page(hook_fargs4_t *a, void *u)
+{
+    void *page;
+
+    if (should_bypass_clean_filter(current_uid()))
+        return;
+    if (!g_fake_status_page || !vmalloc_to_page_fn)
+        return;
+
+    page = vmalloc_to_page_fn(g_fake_status_page);
+    if (!page)
+        return;
+
+    a->ret = (uint64_t)page;
+    a->skip_origin = 1;
+}
+
+static bool install_status_page_redirect(void)
+{
+    unsigned long addr;
+    unsigned long size = status_page_size();
+    void *page;
+
+    if (READ_ONCE(g_status_page_redirect_hooked))
+        return true;
+    if (!vmalloc_fn || !vmalloc_to_page_fn)
+        return false;
+    if (g_hooks + 1 > (int)(sizeof(g_funcs) / sizeof(g_funcs[0])))
+        return false;
+
+    if (!g_fake_status_page) {
+        g_fake_status_page = vmalloc_fn(size);
+        if (!g_fake_status_page)
+            return false;
+        zero_bytes(g_fake_status_page, size);
+        copy_bytes(g_fake_status_page, g_clean_status_bytes,
+                   sizeof(g_clean_status_bytes));
+    }
+
+    page = vmalloc_to_page_fn(g_fake_status_page);
+    if (!page)
+        return false;
+
+    addr = (unsigned long)lookup_name_optional_suffix("selinux_kernel_status_page");
+    if (!addr)
+        return false;
+
+    g_funcs[g_hooks++] = (void *)addr;
+    if (hook_wrap((void *)addr, 1, before_selinux_kernel_status_page,
+                  NULL, NULL) != HOOK_NO_ERR) {
+        g_hooks--;
+        g_funcs[g_hooks] = NULL;
+        return false;
+    }
+
+    WRITE_ONCE(g_status_page_redirect_hooked, true);
+    pr_info("[selinux_hook] status page redirect factory=%px fake_page=%px backing=%px size=%lu\n",
+            (void *)addr, g_fake_status_page, page, size);
+    return true;
 }
 
 /*
@@ -4181,6 +4453,9 @@ static long init(const char *args, const char *event, void *__user r)
     if (!vmalloc_fn)
         vmalloc_fn = (void *)lookup_name_optional_suffix("vmalloc_noprof");
     vfree_fn = (void *)lookup_name_optional_suffix("vfree");
+    vmalloc_to_page_fn = (void *)lookup_name_optional_suffix("vmalloc_to_page");
+    if (!vmalloc_to_page_fn)
+        pr_warn("[selinux_hook] cannot find vmalloc_to_page, status page redirect disabled\n");
     init_task_ptr = lookup_name_optional_suffix("init_task");
     filp_open_fn = (void *)lookup_name_optional_suffix("filp_open");
     filp_close_fn = (void *)lookup_name_optional_suffix("filp_close");
@@ -4303,10 +4578,20 @@ static long init(const char *args, const char *event, void *__user r)
     if (addr) {
         g_funcs[g_hooks++] = (void *)addr;
         selinux_hook_dbg("[selinux_hook] hook sel_mmap_handle_status argc=2\n");
-        hook_wrap((void *)addr, 2, NULL, after_sel_mmap_handle_status, NULL);
+        hook_wrap((void *)addr, 2, before_sel_mmap_handle_status,
+                  after_sel_mmap_handle_status, NULL);
     } else {
         pr_warn("[selinux_hook] cannot find sel_mmap_handle_status, status mmap patch skipped\n");
     }
+
+    /*
+     * Redirect /sys/fs/selinux/status to our own clean page.  This covers
+     * both the read() and mmap() paths because sel_open_handle_status()
+     * caches selinux_kernel_status_page()'s return in filp->private_data.
+     * Merged from the selinux_maf_fork branch.
+     */
+    if (!install_status_page_redirect())
+        pr_warn("[selinux_hook] status page redirect not installed\n");
 
     /* Freeze status page sequence/policyload on old kernels */
     addr = (unsigned long)lookup_name_optional_suffix("selinux_status_update_seqlock");
@@ -4368,7 +4653,8 @@ static long init(const char *args, const char *event, void *__user r)
         } else {
             g_funcs[g_hooks++] = (void *)addr;
             selinux_hook_dbg("[selinux_hook] hook selinux_setprocattr argc=3\n");
-            hook_wrap((void *)addr, 3, before_selinux_setprocattr, NULL, NULL);
+            hook_wrap((void *)addr, 3, before_selinux_setprocattr,
+                      after_selinux_setprocattr_clean_eval, NULL);
         }
     } else {
         pr_warn("[selinux_hook] cannot find selinux_setprocattr\n");
@@ -4464,6 +4750,12 @@ static long exit_(void *__user r)
     WRITE_ONCE(g_write_op_install_deferred, false);
     uninstall_write_op_hooks();
     uninstall_inline_hooks();
+
+    if (g_fake_status_page) {
+        if (vfree_fn)
+            vfree_fn(g_fake_status_page);
+        g_fake_status_page = NULL;
+    }
 
     if (READ_ONCE(g_clean_policydb_direct) && g_clean_policydb) {
         if (policydb_destroy_fn)
