@@ -1,10 +1,14 @@
 name: Build CI
 
 on:
+  # Every push to main (code, module.json, workflow or the KernelPatch
+  # submodule pointer) and every tag builds; the old *.c-only path filter
+  # silently skipped submodule bumps and metadata-only commits.
   push:
-    paths:
-      - ".github/workflows/build-kpm.yml"
-      - "**.c"
+    branches:
+      - main
+    tags:
+      - "*"
 
   workflow_dispatch:
     inputs:
